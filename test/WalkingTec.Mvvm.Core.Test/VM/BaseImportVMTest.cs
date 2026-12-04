@@ -11,6 +11,7 @@ using System.IO;
 using System.Linq;
 using WalkingTec.Mvvm.Core;
 using WalkingTec.Mvvm.Core.Models;
+using WalkingTec.Mvvm.Core.Support.FileHandlers;
 
 namespace WalkingTec.Mvvm.Core.Test.VM
 {
@@ -396,6 +397,85 @@ namespace WalkingTec.Mvvm.Core.Test.VM
         #endregion
 
         #region 错误路径
+
+        /// <summary>
+        /// 验证模板校验和实体转换产生的错误都能写回原工作表和原始行。
+        /// </summary>
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public void ImportErrorWorkbook_UsesSourceRowsAndDataSheet(bool errorDuringConversion)
+        {
+            const string invalidName = "待转换学校";
+            var schoolType = errorDuringConversion ? "公立学校" : "不存在的学校类型";
+            var bytes = GenExcel(typeof(ImportSchoolTemplateVM).Name,
+                new[] { "学校编码", "学校名称", "备注", "学校类型" },
+                new[]
+                {
+                    "001", "正常学校", "", "公立学校",
+                    "002", invalidName, "", schoolType,
+                    "003", invalidName, "", schoolType,
+                    "004", invalidName, "", schoolType
+                });
+
+            using var input = new MemoryStream();
+            input.Write(bytes);
+            input.Position = 0;
+            using (var doc = SpreadsheetDocument.Open(input, true))
+            {
+                var workbook = doc.WorkbookPart;
+                var sheets = workbook.Workbook.Sheets;
+                var dataSheet = sheets.Elements<Sheet>().First();
+                var rows = ((WorksheetPart)workbook.GetPartById(dataSheet.Id))
+                    .Worksheet.GetFirstChild<SheetData>().Elements<Row>().ToArray();
+                rows[2].RowIndex = 7;
+                rows[3].RowIndex = null;
+                rows[4].RowIndex = null;
+                foreach (var cell in rows[2].Elements<Cell>())
+                    cell.CellReference = cell.CellReference.Value[0] + "7";
+                foreach (var cell in rows[3].Elements<Cell>())
+                    cell.CellReference = null;
+                foreach (var cell in rows[4].Elements<Cell>())
+                    cell.CellReference = cell.CellReference.Value[0] + "12";
+
+                // 工作簿中的显示顺序可以与模板按 SheetId 识别的顺序不同。
+                dataSheet.Remove();
+                sheets.Append(dataSheet);
+            }
+
+            if (errorDuringConversion)
+            {
+                _importVm.Template.SchoolName.FormatSingleData =
+                    (object value, BaseTemplateVM template, out string converted, out string error) =>
+                    {
+                        converted = (string)value;
+                        error = converted == invalidName ? "学校名称转换失败" : null;
+                    };
+            }
+
+            DoImport(_importVm, input.ToArray());
+            var errors = _importVm.ErrorListVM.EntityList;
+            CollectionAssert.AreEqual(new long[] { 7, 8, 12 }, errors.Select(error => error.Index).Distinct().ToArray());
+            var rowEightError = errors.First(error => error.Index == 8).Message;
+            errors.Add(new ErrorMessage { Index = 8, Message = rowEightError });
+            errors.Add(new ErrorMessage { Index = 8, Message = "同一行的另一条错误" });
+
+            var result = _importVm.GetErrorJson();
+            Assert.IsTrue(result.Form.TryGetValue("Entity.ErrorFileId", out var fileId));
+            using var context = NewContext();
+            var file = new WtmFileProvider(_importVm.Wtm).GetFile(fileId, true, context);
+            using var stream = file.DataStream;
+            using var report = SpreadsheetDocument.Open(stream, false);
+            var workbookPart = report.WorkbookPart;
+            var reportSheets = workbookPart.Workbook.Sheets.Elements<Sheet>().ToArray();
+            var reportData = ((WorksheetPart)workbookPart.GetPartById(reportSheets.Single(sheet => sheet.SheetId.Value == 1).Id)).Worksheet;
+            var reportMarker = ((WorksheetPart)workbookPart.GetPartById(reportSheets.Single(sheet => sheet.SheetId.Value == 2).Id)).Worksheet;
+            var errorCells = reportData.Descendants<Cell>().Where(cell => cell.CellReference?.Value.StartsWith("E") == true).ToArray();
+            CollectionAssert.AreEqual(new[] { "E7", "E8", "E12" }, errorCells.Select(cell => cell.CellReference.Value).ToArray());
+            Assert.AreEqual($"{rowEightError}\n同一行的另一条错误", errorCells[1].InnerText);
+            Assert.AreEqual(8u, ((Row)errorCells[1].Parent).RowIndex.Value);
+            Assert.AreEqual(nameof(ImportSchoolTemplateVM), reportMarker.Descendants<Cell>().Single().InnerText);
+        }
 
         [TestMethod] public void Import_NoFile_ReturnsError()
         {
