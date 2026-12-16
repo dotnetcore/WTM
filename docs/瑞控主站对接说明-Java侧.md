@@ -100,14 +100,17 @@ token 有效就返回用户信息，无效或过期返回 400。你们验证 tok
     { "ID": "3f0d...", "RoleCode": "001", "RoleName": "管理员", "Tenant": null }
   ],
   "Groups": [
-    { "ID": "5a1c...", "GroupCode": "g001", "GroupName": "总部", "Manager": "admin", "ParentId": null, "Tenant": null }
+    { "ID": "5a1c...", "GroupCode": "g001", "GroupName": "总部", "Manager": "admin", "ParentId": null, "Tenant": null },
+    { "ID": "7d2e...", "GroupCode": "g001-01", "GroupName": "华东分部", "Manager": "", "ParentId": "5a1c...", "Tenant": null }
   ],
   "Attributes": { "IsMainHost": false, "IsDebug": false },
   "TimeTick": 638000000000000000
 }
 ```
 
-实际用到的就几个：`ITCode`（登录名，当唯一标识）、`Name`（显示名）、`Roles[].RoleCode`（权限判断）、`Groups[].GroupCode`（如果你们要按组）。建议按 ITCode 缓存，5 到 10 分钟，别每个请求都打主站。
+实际用到的就几个：`ITCode`（登录名，当唯一标识）、`Name`（显示名）、`Roles[].RoleCode`（权限判断）、`Groups[].GroupCode`（如果你们要按组）。
+
+`Groups` 就是这个用户所属的用户组，用户和组是多对多，一个人可以属于好几个组。注意这个列表里除了他直接勾选的组，还会带上这些组下面的全部子组（只向下，不向上），比如用户属于“总部”，那“总部”下面的“华东分部”也会在列表里。你们如果要按组控制数据范围，直接拿这个列表用就行，不用自己再按树展开一遍。用户组在主站是树形结构，每个组带 `ParentId`（父组的 ID，根节点为空），要按树展示或者要整棵组树的话用 3.9 的接口。建议按 ITCode 缓存，5 到 10 分钟，别每个请求都打主站。
 
 ### 3.2 账号密码换 token（loginjwt）
 
@@ -188,6 +191,117 @@ GET {主站}/api/admin/account/GetFrameworkRoles
 
 ```json
 [ { "Text": "管理员", "Value": "001" }, { "Text": "普通用户", "Value": "002" } ]
+```
+
+### 3.9 用户组树（GetFrameworkGroupsTree）
+
+用户组在主站是树形结构，这个接口返回整棵树，做组织架构展示、按组筛选之类的用：
+
+```
+GET {主站}/api/admin/account/GetFrameworkGroupsTree
+Authorization: Bearer <token>
+```
+
+返回是节点数组，子级挂在 `Children` 里一层层嵌套：
+
+```json
+[
+  {
+    "Text": "总部",
+    "Value": "g001",
+    "Id": "5a1c0000-1111-2222-3333-444455556666",
+    "ParentId": "",
+    "Expended": false,
+    "Leaf": false,
+    "Children": [
+      {
+        "Text": "研发部",
+        "Value": "g00101",
+        "Id": "7d2e0000-1111-2222-3333-444455556666",
+        "ParentId": "5a1c0000-1111-2222-3333-444455556666",
+        "Expended": false,
+        "Leaf": true,
+        "Children": []
+      },
+      {
+        "Text": "市场部",
+        "Value": "g00102",
+        "Id": "9f3a0000-1111-2222-3333-444455556666",
+        "ParentId": "5a1c0000-1111-2222-3333-444455556666",
+        "Expended": false,
+        "Leaf": true,
+        "Children": []
+      }
+    ]
+  }
+]
+```
+
+字段说明：
+
+- `Text` 组名，`Value` 组编码（GroupCode），`Id` 是组的 GUID 字符串；
+- `ParentId` 是父组的 `Id`，根节点是空字符串；叶子节点没有子级（`Leaf` 为 true，`Children` 为空数组或没有这个字段）；
+- `Selected` 恒为 false，接口不会帮你预勾选当前用户的组。要知道某个用户勾了哪些，拿 3.1 返回的 `Groups[].GroupCode` 和树节点的 `Value` 对比，自己标选中；
+- 如果主站给用户配过组的数据权限，树里会只留下有权限的部分，没配过就是全部。
+
+Java 的节点类：
+
+```java
+public class RkGroupTreeNode {
+    private String text;              // 组名
+    private String value;             // 组编码
+    private String id;
+    private String parentId;          // 根节点是 ""
+    private boolean leaf;
+    private List<RkGroupTreeNode> children;
+}
+```
+
+顺带一提，还有个平铺版本 `GET {主站}/api/admin/account/GetFrameworkGroups`，返回不带 `Children` 的扁平列表（`Text`/`Value`/`ParentId`），不想自己拼树、只要个下拉列表的话用它更省事。
+
+### 3.10 按角色查用户详细信息（GetUsersByRole）
+
+这个接口是这次为你们新加的，主站部署后可用。和 3.5 的区别：3.5 只回一串登录名，这个回每个用户的完整信息。
+
+```
+GET {主站}/api/admin/account/GetUsersByRole?keywords=001
+Authorization: Bearer <token>
+```
+
+`keywords` 传角色编码或角色名称都能匹配上（先按编码，再按名称），建议用编码，名称有重名风险。想要编码的话调 3.8 换一下。返回：
+
+```json
+[
+  {
+    "UserId": "b8b2a9d0-1111-2222-3333-444455556666",
+    "ITCode": "zhangsan",
+    "Name": "张三",
+    "IsValid": true,
+    "PhotoId": null,
+    "TenantCode": null
+  },
+  {
+    "UserId": "c9c3b8e1-1111-2222-3333-444455556666",
+    "ITCode": "lisi",
+    "Name": "李四",
+    "IsValid": false,
+    "PhotoId": null,
+    "TenantCode": null
+  }
+]
+```
+
+做消息推送之类的话，自己按 `IsValid` 过滤掉停用的用户。Java 的类：
+
+```java
+public class RkUserSummary {
+    private String userId;
+    private String itCode;      // 登录名
+    private String name;
+    private boolean isValid;    // 停用的用户别推消息
+    private String photoId;
+    private String tenantCode;
+}
 ```
 
 ---
@@ -341,6 +455,8 @@ iframe 里别整页跳主站。postMessage 告诉父窗口，主站来关页签�
 
 - [ ] postman 调 3.2 拿到 access_token（测试账号问我们要）
 - [ ] 拿这个 token 调 3.1，能看到自己的角色
+- [ ] 调 3.9 拿到用户组树，3.1 里返回的 Groups 能在树里对上号（多选的组都在）
+- [ ] 调 3.10 按角色编码能拿到该角色下的用户列表，字段完整（含 IsValid）
 - [ ] 浏览器开 `你们的/sso/login?_remotetoken=xxx`，免登录进首页，地址栏里 token 已清掉
 - [ ] 登录页输入主站账号密码能进系统，错误密码有提示
 - [ ] token 过一小时后操作，能正确回主站重新登录（或走刷新）

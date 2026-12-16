@@ -285,3 +285,9 @@ __pycache__/
 /BaseImportVM_old_top_part.cs
 /old_comments.txt
 /reasonix.toml
+
+# 本地敏感配置兜底：真实密钥走 user-secrets；确需本地覆盖配置用 *.local.json（不入库）
+appsettings.*.local.json
+
+# ZCode 会话计划文件（工具产物，不入库）
+.zcode/plans/

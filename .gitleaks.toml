@@ -1,0 +1,13 @@
+# gitleaks 配置：内置默认规则 + 本项目补充规则
+# 本地扫描：gitleaks detect --source . --redact
+# CI 中由 .github/workflows/secret-scan.yml 调用
+
+[extend]
+useDefault = true
+
+# sk- 开头的 LLM API Key（DeepSeek/OpenAI/Moonshot 等通用格式）
+[[rules]]
+id = "llm-api-key"
+description = "LLM API Key (sk-...)"
+regex = '''\bsk-[A-Za-z0-9][A-Za-z0-9_-]{19,}\b'''
+keywords = ["sk-"]

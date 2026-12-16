@@ -318,6 +318,25 @@ namespace WalkingTec.Mvvm.Mvc.Support
         }
 
         /// <summary>
+        /// 取实体类型对AI开放的可写字段（含继承链上的业务字段）：
+        /// 排除BasePoco声明的审计字段（CreateTime/CreateBy/UpdateTime/UpdateBy，由框架自动填充）
+        /// 与[NotMapped]的不落库辅助属性（Checked/BatchError/ExcelIndex/IsBasePoco及各实体的计算属性）；
+        /// 主键ID保留（编辑接口按ID定位记录）。
+        /// 继承自业务基类的字段（如FrameworkUserBase的登录名/姓名/密码）与派生类字段同等开放。
+        /// </summary>
+        private static IEnumerable<PropertyInfo> GetWritableProperties(Type entityType)
+        {
+            foreach (var prop in entityType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (prop.DeclaringType == typeof(BasePoco))
+                    continue;
+                if (prop.IsDefined(typeof(System.ComponentModel.DataAnnotations.Schema.NotMappedAttribute), false))
+                    continue;
+                yield return prop;
+            }
+        }
+
+        /// <summary>
         /// 由CRUD VM类型生成Schema：取VM的Entity属性对应模型的简单字段，
         /// 描述含中文标签，必填字段同时进入Entity.required列表，
         /// 整体包装为 {Entity:{...}}（WTM标准提交结构）。
@@ -330,7 +349,7 @@ namespace WalkingTec.Mvvm.Mvc.Support
                 return null;
             var props = new Dictionary<string, object>();
             var requiredFields = new List<string>();
-            foreach (var prop in entityProp.PropertyType.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            foreach (var prop in GetWritableProperties(entityProp.PropertyType))
             {
                 var mapped = MapSimpleTypeDict(DescOf(prop), prop.PropertyType);
                 if (mapped == null || props.Count >= 20)
@@ -392,7 +411,7 @@ namespace WalkingTec.Mvvm.Mvc.Support
                     if (entityProp != null)
                     {
                         var fields = new Dictionary<string, object>();
-                        foreach (var prop in entityProp.PropertyType.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                        foreach (var prop in GetWritableProperties(entityProp.PropertyType))
                         {
                             var mapped = MapSimpleType(prop);
                             if (mapped != null && fields.Count < 20)

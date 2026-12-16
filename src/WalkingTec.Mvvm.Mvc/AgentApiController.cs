@@ -235,7 +235,8 @@ namespace WalkingTec.Mvvm.AgentApi
         }
 
         /// <summary>
-        /// 代码节点AI生成：按用户描述生成单个C#函数
+        /// 代码节点AI生成：委托 AiCodePromptBuilder 的纯函数模式统一生成
+        /// （提示词与system/user语义在服务层归口维护），响应保持纯字符串代码
         /// </summary>
         /// <param name="input">功能描述</param>
         /// <returns>生成的代码</returns>
@@ -245,16 +246,20 @@ namespace WalkingTec.Mvvm.AgentApi
         {
             if (string.IsNullOrWhiteSpace(input?.Prompt))
                 return BadRequest("请描述要生成的函数功能");
-            var llm = Wtm?.ServiceProvider?.GetService(typeof(LlmService)) as LlmService
-                ?? new LlmService(ConfigInfo?.Llm ?? new LlmOption());
-            var system = "你是C#代码生成器。只输出一个完整的C#静态方法定义，不要类和命名空间包装，不要解释。" +
-                "要求：方法为 public static，参数和返回值使用简单类型（double/int/string/bool/DateTime），" +
-                "只能使用 System 基础类型和 System.Linq，不要访问数据库/网络/文件。" +
-                "输出格式：直接给出方法代码，用```csharp包裹。";
-            var code = await llm.ChatAsync(system, input.Prompt);
-            //剥离markdown围栏
-            code = System.Text.RegularExpressions.Regex.Replace(code?.Trim() ?? "", "^```[a-zA-Z#]*\\s*|\\s*```$", "");
-            return Ok(code.Trim());
+            AiPureFunctionResult result = null;
+            string error = null;
+            await AiCodePromptBuilder.GenerateStreamAsync(null, null, input.Prompt, Wtm, e =>
+            {
+                if (e.Type == "result" && e.Data is AiPureFunctionResult r)
+                    result = r;
+                else if (e.Type == "error")
+                    error = e.Text;
+            });
+            if (error != null)
+                return BadRequest(error);
+            if (string.IsNullOrEmpty(result?.Code))
+                return BadRequest("生成失败，请重试");
+            return Ok(result.Code);
         }
 
         private static string TypeName(Type t)

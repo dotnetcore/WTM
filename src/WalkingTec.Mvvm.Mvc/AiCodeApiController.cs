@@ -2,7 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using WalkingTec.Mvvm.Core;
 using WalkingTec.Mvvm.Core.Support.AiCode;
@@ -45,6 +50,112 @@ namespace WalkingTec.Mvvm.Mvc
 
             var result = await AiCodePromptBuilder.GenerateAsync(vmType, input.FuncName, input.Prompt, Wtm);
             return Ok(result);
+        }
+
+        /// <summary>
+        /// 按VM类型与函数名流式生成AI代码（SSE）。vmType 传空时进入纯函数模式
+        /// （Agent编排代码节点场景：无VM上下文，生成沙箱内的简单静态函数，结果携带方法签名）。
+        /// 事件流每条为一行 data: JSON，事件类型：
+        /// stage=阶段变更（正在生成代码/编译校验/AI安全审查/重试修正）、delta=模型增量输出、
+        /// result=最终结果（VM模式为生成结果对象，纯函数模式含方法签名）、error=错误。
+        /// 客户端断开（用户停止）经 CancellationToken 即时中断底层LLM调用；
+        /// 静默阶段（编译/审查）每15秒发送SSE注释保活帧，防止代理断开空闲连接
+        /// </summary>
+        /// <param name="input">vmType（空=纯函数模式）、funcName、prompt</param>
+        /// <param name="cancellationToken">请求取消令牌（客户端断开时触发）</param>
+        [HttpPost("generate-stream")]
+        public async Task GenerateStream([FromBody] AiCodeGenerateInput input, CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(input?.Prompt))
+            {
+                Response.StatusCode = 400;
+                await Response.WriteAsync("请输入需求描述（提示词）");
+                return;
+            }
+            var conf = ConfigInfo?.AiCode;
+            if (conf?.Enabled == false)
+            {
+                Response.StatusCode = 400;
+                await Response.WriteAsync("AI代码功能未启用（AiCode:Enabled=false）");
+                return;
+            }
+            //VM模式下类型解析失败按普通400返回（SSE响应头尚未写出）；纯函数模式跳过解析
+            var vmType = ResolveVmType(input.VmType);
+            if (string.IsNullOrWhiteSpace(input.VmType) == false && vmType == null)
+            {
+                Response.StatusCode = 400;
+                await Response.WriteAsync($"找不到VM类型：{input.VmType}（需要CRUDVM类的FullName）");
+                return;
+            }
+
+            Response.StatusCode = 200;
+            Response.ContentType = "text/event-stream; charset=utf-8";
+            Response.Headers["Cache-Control"] = "no-cache";
+            Response.Headers["X-Accel-Buffering"] = "no";
+
+            //事件经无界Channel缓冲（事件体量小，LLM单次输出上限约2000个delta也仅数百KB）：
+            //生成逻辑与响应写出解耦，保证Response始终单线程写入，且不会因缓冲满而丢事件
+            var channel = Channel.CreateUnbounded<AiGenerateEvent>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+            var producer = Task.Run(async () =>
+            {
+                try
+                {
+                    await AiCodePromptBuilder.GenerateStreamAsync(vmType, input.FuncName, input.Prompt, Wtm,
+                        e => channel.Writer.TryWrite(e), cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    //用户停止，静默结束
+                }
+                catch (Exception ex)
+                {
+                    channel.Writer.TryWrite(new AiGenerateEvent { Type = "error", Text = ex.Message });
+                }
+                finally
+                {
+                    channel.Writer.TryComplete();
+                }
+            }, cancellationToken);
+
+            var jsonOption = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+            try
+            {
+                while (true)
+                {
+                    //最多静默等待15秒，超时发保活帧防代理断链
+                    using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                    {
+                        waitCts.CancelAfter(TimeSpan.FromSeconds(15));
+                        bool hasMore;
+                        try
+                        {
+                            hasMore = await channel.Reader.WaitToReadAsync(waitCts.Token);
+                        }
+                        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            await Response.WriteAsync(": ping\n\n", cancellationToken);
+                            await Response.Body.FlushAsync(cancellationToken);
+                            continue;
+                        }
+                        if (!hasMore)
+                            break;
+                    }
+                    while (channel.Reader.TryRead(out var evt))
+                    {
+                        var json = JsonSerializer.Serialize(evt, jsonOption);
+                        await Response.WriteAsync($"data: {json}\n\n", cancellationToken);
+                    }
+                    await Response.Body.FlushAsync(cancellationToken);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                //客户端已断开，结束响应
+            }
+            finally
+            {
+                await producer;
+            }
         }
 
         /// <summary>

@@ -1,0 +1,41 @@
+#!/bin/sh
+# 提交前密钥扫描：命中即拒绝提交。确认误报时可用 git commit --no-verify 跳过
+# 启用方式（每个克隆执行一次）：git config core.hooksPath .githooks
+
+# 只检查本次暂存的新增行
+added=$(git diff --cached -U0 --diff-filter=ACMR | grep -a '^+' | grep -av '^+++')
+
+hits=$(printf '%s\n' "$added" | grep -anEi \
+  -e 'sk-[A-Za-z0-9][A-Za-z0-9_-]{19,}' \
+  -e '-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----' \
+  -e 'ghp_[A-Za-z0-9]{36}' \
+  -e 'gho_[A-Za-z0-9]{36}' \
+  -e 'AKIA[0-9A-Z]{16}' \
+  -e '(apikey|apisecret|secretkey|access[_-]?key|password)[a-z_]*[[:space:]]*[:=][[:space:]]*"[A-Za-z0-9+/_-]{20,}"')
+
+if [ -n "$hits" ]; then
+  echo "================ 检测到疑似密钥，提交被拦截 ================"
+  echo "$hits"
+  echo "=========================================================="
+  echo "真实密钥请移入 user-secrets 或环境变量后再提交；确认误报可用 git commit --no-verify"
+  exit 1
+fi
+
+# 防 Vue3Demo 本地私有状态被意外提交：该目录700+文件设了skip-worktree且整体在info/exclude里，
+# status/diff 对它的暂存变化失明（曾因此产生误判）。此处用底层比对兜底（skip-worktree 骗不过
+# ls-files/ls-tree）：索引中该目录与 HEAD 不一致时拒绝提交，
+# 防止显式 git add、工具行为变化等把本地内容带进历史。确要提交时先确认内容再用 --no-verify
+WTM_PRIVATE_DIR="demo/WalkingTec.Mvvm.Vue3Demo"
+idx_tree=$(git ls-files -s -- "$WTM_PRIVATE_DIR" | awk '{print $2, $4}' | sort)
+head_tree=$(git ls-tree -r HEAD -- "$WTM_PRIVATE_DIR" | awk '{print $3, $4}' | sort)
+if [ "$idx_tree" != "$head_tree" ]; then
+  echo "================ $WTM_PRIVATE_DIR 的暂存内容与 HEAD 不一致，提交被拦截 ================"
+  tmp_i=$(mktemp); tmp_h=$(mktemp)
+  printf '%s\n' "$idx_tree" > "$tmp_i"
+  printf '%s\n' "$head_tree" > "$tmp_h"
+  diff "$tmp_i" "$tmp_h" | sed -n '1,20p'
+  rm -f "$tmp_i" "$tmp_h"
+  echo "该目录为本地私有状态（skip-worktree + info/exclude）。确认要提交这些改动时使用 git commit --no-verify"
+  exit 1
+fi
+exit 0

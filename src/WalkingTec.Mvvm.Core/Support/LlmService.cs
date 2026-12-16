@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace WalkingTec.Mvvm.Core
@@ -18,6 +20,8 @@ namespace WalkingTec.Mvvm.Core
     {
         private readonly HttpClient _httpClient;
         private readonly string _chatPath;
+        // 流式对话专用客户端：超时设为无限（默认100秒会把长生成整体掐断），生命周期由调用方的 CancellationToken 控制
+        private readonly HttpClient _streamHttpClient;
         private readonly HttpClient _visionClient;
         private readonly string _visionPath;
         private readonly LlmOption _options;
@@ -31,6 +35,10 @@ namespace WalkingTec.Mvvm.Core
             _options = options ?? throw new ArgumentNullException(nameof(options));
 
             (_httpClient, _chatPath) = CreateClient(options.ChatApiUrl, options.ApiKey);
+            // 流式客户端与对话客户端同址同钥，仅超时策略不同
+            _streamHttpClient = new HttpClient { BaseAddress = _httpClient.BaseAddress, Timeout = Timeout.InfiniteTimeSpan };
+            if (!string.IsNullOrEmpty(options.ApiKey))
+                _streamHttpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", options.ApiKey);
             // 图像理解接口未单独配置时，回退使用对话接口的地址与密钥
             var visionUrl = !string.IsNullOrEmpty(options.VisionApiUrl) ? options.VisionApiUrl : options.ChatApiUrl;
             var visionKey = !string.IsNullOrEmpty(options.VisionApiKey) ? options.VisionApiKey : options.ApiKey;
@@ -122,6 +130,80 @@ namespace WalkingTec.Mvvm.Core
                     new { type = "text", text = question },
                     new { type = "image_url", image_url = new { url = imageDataUrl, detail = "auto" } }
                 }}});
+        }
+
+        /// <summary>
+        /// 发起流式对话：以 SSE 方式读取模型的增量输出，每收到一段文本立即通过 onDelta 回调，
+        /// 供前端实时展示生成中间内容；使用独立客户端与 ResponseHeadersRead，
+        /// 超时不约束整个流的读取（长生成不会被掐断），改由取消令牌控制生命周期
+        /// </summary>
+        /// <param name="systemMessage">系统提示词，可为空</param>
+        /// <param name="userMessage">用户提示词</param>
+        /// <param name="onDelta">增量文本回调，每段调用一次，可为空</param>
+        /// <param name="cancellationToken">取消令牌（客户端断开/用户停止时中断底层 LLM 调用）</param>
+        /// <returns>模型返回的完整回答文本（所有增量按序拼接）</returns>
+        public async Task<string> ChatStreamAsync(string systemMessage, string userMessage, Action<string> onDelta, CancellationToken cancellationToken = default)
+        {
+            var messages = new List<object>();
+            if (!string.IsNullOrEmpty(systemMessage)) messages.Add(new { role = "system", content = systemMessage });
+            messages.Add(new { role = "user", content = userMessage });
+            var body = new Dictionary<string, object>
+            {
+                ["model"] = _options.Model,
+                ["messages"] = messages,
+                ["temperature"] = 0.3,
+                ["max_tokens"] = 2000,
+                ["stream"] = true,
+            };
+            ApplyExtraBody(body, _options.ExtraBodyJson);
+            // 总时长上限10分钟：防止连接异常挂死（正常长生成远短于此，用户停止经 cancellationToken 即时生效）
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromMinutes(10));
+            var request = new HttpRequestMessage(HttpMethod.Post, _chatPath)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json")
+            };
+            using var response = await _streamHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                var err = await response.Content.ReadAsStringAsync(cts.Token);
+                throw new InvalidOperationException($"LLM API {(int)response.StatusCode}: {err}");
+            }
+            using var stream = await response.Content.ReadAsStreamAsync(cts.Token);
+            using var reader = new StreamReader(stream);
+            var full = new StringBuilder();
+            //ReadLineAsync返回null即流结束（避免EndOfStream在异步方法中同步阻塞网络读取）
+            string line;
+            while ((line = await reader.ReadLineAsync(cts.Token)) != null)
+            {
+                if (string.IsNullOrEmpty(line) || !line.StartsWith("data:"))
+                    continue; // 忽略空行、注释帧与事件行
+                var payload = line.Substring(5).Trim();
+                if (payload == "[DONE]")
+                    break;
+                string piece = null;
+                try
+                {
+                    using var doc = JsonDocument.Parse(payload);
+                    if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0
+                        && choices[0].TryGetProperty("delta", out var delta)
+                        && delta.TryGetProperty("content", out var c)
+                        && c.ValueKind == JsonValueKind.String)
+                    {
+                        piece = c.GetString();
+                    }
+                }
+                catch (JsonException)
+                {
+                    /* 跳过无法解析的分片 */
+                }
+                if (!string.IsNullOrEmpty(piece))
+                {
+                    full.Append(piece);
+                    onDelta?.Invoke(piece);
+                }
+            }
+            return full.ToString();
         }
 
         /// <summary>
