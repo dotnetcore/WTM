@@ -269,13 +269,8 @@ namespace WalkingTec.Mvvm.Core
                 //以只读方式打开上传的Excel文件
                 using (var doc = SpreadsheetDocument.Open(new MemoryStream(fileBytes), false))
                 {
-                    //获取工作簿，并按SheetId顺序取出所有工作表
                     var workbookPart = doc.WorkbookPart;
-                    if (workbookPart?.Workbook == null) return;
-                    var sheetsElement = workbookPart.Workbook.GetFirstChild<Sheets>();
-                    if (sheetsElement == null) return;
-                    var sheets = sheetsElement.Elements<Sheet>()
-                        .OrderBy(s => s.SheetId?.Value ?? 0).ToList();
+                    var sheets = GetTemplateSheets(workbookPart).ToList();
 
                     // read previous template format
                     //读取第二个工作表（模板标记页）C1单元格中记录的模板类型，验证上传文件是否为本模块的模板
@@ -303,10 +298,10 @@ namespace WalkingTec.Mvvm.Core
                     //获取第一个工作表（数据页）的数据区
                     var dataPart = (WorksheetPart)workbookPart.GetPartById(sheets[0].Id);
                     var dataSheet = dataPart.Worksheet.GetFirstChild<SheetData>();
-                    var allRows = dataSheet.Elements<Row>().ToList();
+                    var allRows = GetWorksheetRows(dataSheet).ToList();
                     if (allRows.Count == 0) return;
 
-                    var headerRow = allRows[0];
+                    var headerRow = allRows[0].Row;
                     int headerCellCount = headerRow.Elements<Cell>().Count();
 
                     ///
@@ -351,11 +346,9 @@ namespace WalkingTec.Mvvm.Core
 
                     ///
                     //从第二行开始逐行读取数据，连续10个空行视为数据已结束
-                    int rowIndex = 2;
                     int consecutiveEmptyRows = 0;
-                    for (int r = 1; r < allRows.Count; r++)
+                    foreach (var (row, rowIndex) in allRows.Skip(1))
                     {
-                        var row = allRows[r];
                         var cells = row.Elements<Cell>().ToList();
 
                         if (IsEmptyRowOpenXml(cells, columnCount))
@@ -409,7 +402,6 @@ namespace WalkingTec.Mvvm.Core
                         }
                         result.ExcelIndex = rowIndex;
                         TemplateData.Add(result);
-                        rowIndex++;
                     }
                 }
                 return;
@@ -421,7 +413,37 @@ namespace WalkingTec.Mvvm.Core
             }
         }
 
-        ///
+        private static IEnumerable<Sheet> GetTemplateSheets(WorkbookPart workbookPart)
+        {
+            var sheets = workbookPart?.Workbook?.Sheets?.Elements<Sheet>() ?? Enumerable.Empty<Sheet>();
+            return sheets.OrderBy(sheet => sheet.SheetId?.Value ?? 0);
+        }
+
+        private static IEnumerable<(Row Row, int Index)> GetWorksheetRows(SheetData sheetData)
+        {
+            var previousIndex = 0;
+            foreach (var row in sheetData.Elements<Row>())
+            {
+                if (row.RowIndex?.Value is uint explicitIndex)
+                {
+                    previousIndex = (int)explicitIndex;
+                }
+                else
+                {
+                    // 行号缺失时优先使用单元格引用；两者都缺失时接在上一行之后。
+                    var cell = row.Elements<Cell>().FirstOrDefault(cell => cell.CellReference != null);
+                    var reference = (cell?.CellReference?.Value).AsSpan();
+                    var rowNumberStart = 0;
+                    while (rowNumberStart < reference.Length && char.IsAsciiLetter(reference[rowNumberStart]))
+                    {
+                        rowNumberStart++;
+                    }
+                    previousIndex = int.TryParse(reference[rowNumberStart..], out var index) ? index : previousIndex + 1;
+                }
+                yield return (row, previousIndex);
+            }
+        }
+
         /// <summary>
 ///
         /// </summary>
@@ -535,7 +557,7 @@ namespace WalkingTec.Mvvm.Core
             //循环Excel中的数据
             foreach (var item in TemplateData)
             {
-                int rowIndex = 2;
+                var rowIndex = (int)item.ExcelIndex;
                 bool isMainData = false;
 
                 //主表信息
@@ -1471,12 +1493,11 @@ namespace WalkingTec.Mvvm.Core
             if (string.IsNullOrEmpty(err))
             {
                 //没有整体错误时，把具体行的错误写回Excel并生成错误文件供下载
-                Models.IWtmFile fa = null;
                 if(Wtm.ServiceProvider == null) {
                     return mse;
                 }
                 var fp = Wtm.ServiceProvider.GetRequiredService<WtmFileProvider>();
-                fa = fp.GetFile(UploadFileId, true, DC);
+                var file = fp.GetFile(UploadFileId, false, DC);
                 //反射获取模板中定义的所有Excel列，并计算总列数（动态列按子列展开）
                 var propetys = Template.GetType().GetFields().Where(x => x.FieldType == typeof(ExcelPropety)).ToList();
                 List<ExcelPropety> excelPropetys = new List<ExcelPropety>();
@@ -1491,49 +1512,44 @@ namespace WalkingTec.Mvvm.Core
                 {
                     columnCount = columnCount + dynamicColumn.DynamicColumns.Count - 1;
                 }
-                byte[] newBytes;
-                //以可写方式打开原始上传的Excel，在每条出错行的行尾追加错误信息单元格
-                using (var ms = new MemoryStream(excelData))
+                var errorsByRow = (ErrorListVM?.EntityList ?? Enumerable.Empty<ErrorMessage>())
+                    .Where(error => error.Index > 0).ToLookup(error => error.Index);
+                var errorColumn = OpenXmlHelper.GetColumnLetter(columnCount);
+                using var ms = new MemoryStream();
+                ms.Write(excelData);
+                ms.Position = 0;
                 using (var doc = SpreadsheetDocument.Open(ms, true))
                 {
                     var workbookPart = doc.WorkbookPart;
-                    var sheets = workbookPart.Workbook.GetFirstChild<Sheets>().Elements<Sheet>().ToList();
-                    if (sheets.Count > 0)
+                    var dataSheet = GetTemplateSheets(workbookPart).FirstOrDefault();
+                    if (dataSheet != null)
                     {
-                        var dataPart = (WorksheetPart)workbookPart.GetPartById(sheets[0].Id);
+                        var dataPart = (WorksheetPart)workbookPart.GetPartById(dataSheet.Id);
                         var sheetData = dataPart.Worksheet.GetFirstChild<SheetData>();
 
-                        foreach (var e in ErrorListVM?.EntityList)
+                        foreach (var (row, rowIndex) in GetWorksheetRows(sheetData))
                         {
-                            if (e.Index > 0)
+                            var rowErrors = errorsByRow[rowIndex];
+                            if (!rowErrors.Any())
                             {
-                                uint rowIdx = (uint)(e.Index - 1);
-                                Row row = sheetData.Elements<Row>().FirstOrDefault(r => r.RowIndex == rowIdx);
-                                if (row != null)
-                                {
-                                    //在最后一列之后追加一个单元格，写入该行的错误信息
-                                    string colLetter = OpenXmlHelper.GetColumnLetter(columnCount);
-                                    string cellRef = $"{colLetter}{rowIdx}";
-                                    Cell errorCell = new Cell() { CellReference = cellRef };
-                                    errorCell.DataType = CellValues.InlineString;
-                                    errorCell.AppendChild(new InlineString(new Text(e.Message)));
-                                    row.AppendChild(errorCell);
-                                }
+                                continue;
                             }
+                            var messages = rowErrors.Select(error =>
+                                error.Message ?? CoreProgram._localizer?["Sys.ImportError"]?.Value ?? "Import failed");
+                            row.RowIndex ??= (uint)rowIndex;
+                            row.AppendChild(new Cell(new InlineString(new Text(string.Join("\n", messages.Distinct()))))
+                            {
+                                CellReference = errorColumn + rowIndex,
+                                DataType = CellValues.InlineString
+                            });
                         }
                     }
-                    workbookPart.Workbook.Save();
-                    newBytes = ms.ToArray();
                 }
-                //将带错误标识的Excel重新上传，返回错误文件Id供前端下载
-                using (var uploadMs = new MemoryStream(newBytes))
-                {
-                    uploadMs.Position = 0;
-                    var newfile = fp.Upload("Error-" + fa.FileName, uploadMs.Length, uploadMs);
-                    err = CoreProgram._localizer?["Sys.ImportError"];
-                    mse.Form.Add("Entity.Import", err);
-                    mse.Form.Add("Entity.ErrorFileId", newfile.GetID());
-                }
+                // 关闭 Open XML 文档后，流中才包含完整的工作簿。
+                ms.Position = 0;
+                var errorFile = fp.Upload("Error-" + file.FileName, ms.Length, ms);
+                mse.Form.Add("Entity.Import", CoreProgram._localizer?["Sys.ImportError"]);
+                mse.Form.Add("Entity.ErrorFileId", errorFile.GetID());
             }
             else
             {
